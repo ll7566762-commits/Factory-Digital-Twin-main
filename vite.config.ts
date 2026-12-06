@@ -13,6 +13,7 @@ export default defineConfig({
       '/api': 'http://localhost:5174'
     }
   },
+  // 接口测试用 Node 自带 test runner（node:sqlite 是实验模块，Vite 不认识）
   test: {
     environment: 'node',
     include: ['src/core/**/*.test.ts']

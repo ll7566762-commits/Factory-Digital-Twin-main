@@ -7,21 +7,23 @@
 ```bash
 npm install
 npm run dev          # 默认 http://localhost:5173
-npm test             # Vitest，核心计算用例
+npm test             # 核心计算（Vitest）+ 后端接口（Node test runner）
 npm run build        # tsc -b + vite build
 npm run preview      # 预览 dist
 ```
 
 本机当前开发地址：<http://localhost:5199>（`npm run dev -- --port 5199`）。构建产物预览默认 4173。
 
-可选后端（参数快照，内存存储，端口 5174）：
+后端（Express + SQLite，端口 5174）：
 
 ```bash
-npm run server       # tsx src/server/index.ts
-npm run dev:all      # 前端 + 后端一起起
+copy .env.example .env   # 首次：按需填 AI_API_KEY，不填也能跑
+npm run server           # 起后端，方案存 data/app.db
+npm run server:dev       # 带热重载
+npm run dev:all          # 前端 + 后端一起起
 ```
 
-Vite 已把 `/api` 代理到 `http://localhost:5174`。
+Vite 已把 `/api` 代理到 `http://localhost:5174`。执行过 `npm run build` 后，`npm run server` 会直接用 5174 托管 `dist`，单端口演示，不用再开 Vite。
 
 ## 四个页面
 
@@ -67,11 +69,26 @@ src/
     capacity.ts               瓶颈、日产能、整线良率
     cost.ts                   A/B/C 成本、推荐方案、敏感性、盈亏平衡
     simulate.ts               确定性仿真状态推进
+    version.ts                计算口径版本号
     index.ts                  核心导出
     __tests__/
       baseline.test.ts        手算基准对账（三工序 / 2000 件旧料）
       idempotent.test.ts      幂等与不变量
-  server/index.ts             可选 Express 快照服务：POST/GET /api/snapshot
+  server/
+    index.ts                  服务入口：开库、迁移旧快照、监听、优雅关闭
+    app.ts                    Express 组装：中间件、路由、静态托管、错误处理
+    env.ts                    .env 读取与配置归一
+    db.ts                     SQLite 建库、建表、schema 版本
+    store.ts                  仓储层：方案/版本/决策的 SQL
+    lib/http.ts               HttpError 与异步路由包装
+    lib/validate.ts           请求体校验与归一（算钱接口拒绝 NaN）
+    lib/prompt.ts             服务端 AI 提示词组装
+    routes/health.ts          GET  /api/health
+    routes/snapshots.ts       兼容前端的 /api/snapshot(s)
+    routes/projects.ts        方案、版本、按方案出决策
+    routes/compute.ts         /api/decision、/api/capacity、/api/simulate
+    routes/ai.ts              /api/ai/status、/api/ai/chat（Key 只在服务端）
+    __tests__/api.test.ts     接口测试（Node 自带 test runner）
 index.html                    页面入口
 vite.config.ts                Vite 配置、/api 代理、Vitest 配置
 tsconfig.json                 TS strict
@@ -107,8 +124,79 @@ tsconfig.json                 TS strict
 ## 计算与测试
 
 - 核心是纯函数：`capacity.ts`（产能/瓶颈）、`cost.ts`（A/B/C 与推荐）、`simulate.ts`（确定性推进）。
-- `npm test` 运行 `src/core/__tests__`，覆盖手算基准和幂等；当前 10 项通过。
+- `npm test` 先跑 `src/core/__tests__`（Vitest，10 项），再跑 `src/server/__tests__`（Node test runner，10 项接口用例）。
+- 接口测试单独跑：`npm run test:api`。之所以不用 Vitest：`node:sqlite` 还是实验模块，Vite 会把它当普通包去解析。
 - 所有日期显式传 `asOfDate`，不读系统时钟。
+
+## 后端（Express + SQLite）
+
+技术选型：Express 4 + TypeScript + Node 22 自带的 `node:sqlite`。不引原生依赖，`npm install` 不会卡在 Windows 编译；数据库就是一个文件 `data/app.db`，拷走即备份。
+
+### 数据表
+
+| 表 | 存什么 | 关键约束 |
+| --- | --- | --- |
+| `projects` | 一份完整方案（前端 SnapshotPayload）+ 列表用元信息 | `id` 主键，同名保存即覆盖，`revision` 自增 |
+| `versions` | 每次参数变化追加的 `DecisionInput` | `(project_id, hash)` 唯一，相同输入不重复写 |
+| `decisions` | 每次计算的输入与结果留档 | `snapshot_id` 可对回报告快照号 |
+
+首次启动会自动把旧的 `data/snapshots.json` 导进 `projects`（只导一次，记在 `meta` 表）。
+
+### 接口
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET | `/api/health` | 存活、库内计数、AI 是否接通 |
+| GET | `/api/snapshots?full=1` | 兼容前端：方案列表 |
+| POST | `/api/snapshot` | 兼容前端：保存 `{ id, input, result }` |
+| GET | `/api/snapshot/:id` | 兼容前端：取回 |
+| PATCH | `/api/snapshot/:id` | 改名 `{ name }` |
+| DELETE | `/api/snapshot/:id` | 删除方案（版本级联删） |
+| GET | `/api/projects?q=&limit=&offset=` | 方案列表（搜索、分页） |
+| POST | `/api/projects` | 新建 `{ name?, payload }` |
+| GET/PUT/PATCH/DELETE | `/api/projects/:id` | 读取 / 覆盖 / 改名 / 删除 |
+| GET/POST | `/api/projects/:id/versions` | 版本列表 / 追加（自动去重） |
+| GET/DELETE | `/api/versions/:id` | 单个版本 |
+| GET | `/api/projects/:id/decision` | 用方案当前参数出决策并留档 |
+| GET | `/api/projects/:id/decisions` | 该方案的历史决策 |
+| POST | `/api/decision` | 计算 A/B/C：`{ input, projectId? }` |
+| POST | `/api/capacity` | 产能、良率、瓶颈与原因 |
+| POST | `/api/simulate` | 确定性仿真 `{ pipeline, feedstock, totalSec, dtSec }` |
+| GET | `/api/ai/status` | AI 是否配置（不回传 Key） |
+| POST | `/api/ai/chat` | 报告问答 `{ input, messages }`，Key 只在服务端 |
+
+约定：
+
+- 计算类接口既接受 `{ input: {...} }`，也接受直接传 `DecisionInput`。
+- 参数缺失或越界返回 `400 { error, code: 'INVALID_INPUT', details: { field } }`，不会拿 NaN 算出假结论。
+- `/api` 下未命中的路径返回 JSON 404，不会掉进前端页面。
+- 配了 `API_TOKEN` 后，除 `/api/health` 外都要带 `x-api-token`。
+
+### 配置
+
+复制 `.env.example` 为 `.env`：
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `HOST` | `127.0.0.1` | 局域网演示改 `0.0.0.0` |
+| `PORT` | `5174` | 后端端口 |
+| `DB_FILE` | `data/app.db` | SQLite 文件 |
+| `API_TOKEN` | 空 | 设了就开鉴权 |
+| `CORS_ORIGIN` | `*` | 收紧时写逗号分隔的来源 |
+| `AI_BASE_URL` | `https://api.deepseek.com` | 任意 OpenAI 兼容接口 |
+| `AI_API_KEY` | 空 | 不填则 `/api/ai/chat` 返回 503 |
+| `AI_MODEL` | `deepseek-chat` | 模型名 |
+| `AI_TIMEOUT_MS` | `60000` | 上游超时 |
+
+### 单端口演示
+
+```bash
+npm run build
+npm run server
+# 浏览器打开 http://127.0.0.1:5174
+```
+
+`dist/index.html` 存在时，后端自动托管前端并对非 `/api` 路径回退到 `index.html`。
 
 ## GitHub
 
@@ -116,7 +204,7 @@ tsconfig.json                 TS strict
 
 ## 说明与限制
 
-- 前端没有持久化后端；版本和仿真在内存中，刷新即重置；快照服务是可选的内存版。
+- 版本历史、仿真结果仍在前端内存推进；方案、版本、决策记录已持久化到 `data/app.db`，刷新页面后可从「已保存方案」载入。
 - 3D 设备是简化体块，不是按 PDF 逐台精细建模；设备名称/型号/功能已按设备表落地。
 - `ux/`、`shots/` 是本地参考和验收截图，已加入 `.gitignore`，不进仓库。
-- AI 问答由浏览器直接请求所配置接口，需要接口允许跨域。
+- 报告 AI 问答前端仍可直连（Key 存浏览器）；后端 `/api/ai/chat` 是更安全的代理方式，Key 只留在 `.env`。

@@ -10,8 +10,10 @@ ux/
 *.log
 .env
 .env.*
+!.env.example
 .vite/
 *.tmp
 *.tmpdir/
 .DS_Store
 Thumbs.db
+data/

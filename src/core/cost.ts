@@ -5,8 +5,7 @@ import type {
   PlanResult, RiskLevel, SensitivityItem
 } from './types'
 import { bottleneck, dailyCapacity, lineGrossDaily, lineYield, newDailyCapacity } from './capacity'
-
-const CALC_VERSION = '0.1.0'
+import { CALC_VERSION } from './version'
 
 // 日期差（天，可为负）。解析 ISO 字符串，不读系统时钟。
 function daysBetween(fromISO: string, toISO: string): number {
