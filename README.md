@@ -4,6 +4,8 @@
 
 ## 快速开始
 
+Windows 下双击 `启动项目.bat`，会自动起后端并打开 <http://127.0.0.1:5174>，不用敲命令。
+
 ```bash
 npm install
 npm run dev          # 默认 http://localhost:5173
